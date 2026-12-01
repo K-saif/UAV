@@ -20,6 +20,8 @@ class TargetFollowerNode(Node):
         # Load lightweight YOLO model
         self.model = YOLO('yolo11n.pt')  
         self.target_class_id = 0  # COCO class ID (32 = sports ball / 0 = person)
+        self.frame_count = 0
+        self.colour_fails = 0
 
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -117,52 +119,65 @@ class TargetFollowerNode(Node):
         # Bhattacharyya distance to the stored target colour: 0 = identical, 1 = completely different
         return cv2.compareHist(self.target_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
 
+    # Replace pick_target (and outfit_match) in your node class with these two methods.
+    # Add to __init__:   self.frame_count = 0   and   self.colour_fails = 0
+    # Needs this import at the top of the node file: cv2
+
+    def outfit_score(self, frame, person):
+        """1.0 or more = red shirt AND dark pants. If the legs are out of the frame, only the red shirt is checked."""
+        tid, x1, y1, x2, y2 = person
+        w, h = x2 - x1, y2 - y1
+        x1, y1 = max(0, x1), max(0, y1)
+        cut_off = y2 >= frame.shape[0] - 3       # box touches the bottom edge: target is close, legs not visible
+        top, bottom = (0.15, 0.75) if cut_off else (0.22, 0.45)    # look at a taller area for the shirt then
+        shirt = frame[int(y1 + top * h):int(y1 + bottom * h), int(x1 + 0.30 * w):int(x1 + 0.70 * w)]
+        pants = frame[int(y1 + 0.55 * h):int(y1 + 0.85 * h), int(x1 + 0.25 * w):int(x1 + 0.75 * w)]
+        if shirt.size == 0 or pants.size == 0:
+            return 0.0
+        hsv = cv2.cvtColor(shirt, cv2.COLOR_BGR2HSV)
+        # Pure, strong red only (brown is around hue 10). Red wraps around, so it needs two ranges
+        red = cv2.inRange(hsv, (0, 160, 40), (4, 255, 255)) | cv2.inRange(hsv, (175, 160, 40), (179, 255, 255))
+        # Dark grey or black pants: little colour, or almost no light (saturated navy is rejected)
+        pants_hsv = cv2.cvtColor(pants, cv2.COLOR_BGR2HSV)
+        dark = cv2.inRange(pants_hsv, (0, 0, 0), (179, 60, 200)) | cv2.inRange(pants_hsv, (0, 0, 0), (179, 255, 20))
+        red_part = cv2.countNonZero(red) / red.size
+        dark_part = cv2.countNonZero(dark) / dark.size
+        if red_part > 0.1:
+            self.get_logger().info(f"ID {tid}: red shirt {red_part:.2f}, dark pants {dark_part:.2f}")
+        if cut_off:
+            return red_part / 0.35
+        return min(red_part / 0.45, dark_part / 0.25)
+
     def pick_target(self, frame, people, img_center_x):
-        if not people:
-            return None
+        check_colour = self.frame_count % 10 == 0
+        self.frame_count += 1
 
-        # 1. First lock (or no usable colour yet): the person closest to the image centre
-        if self.target_id is None or self.target_hist is None:
-            for person in sorted(people, key=lambda p: abs((p[1] + p[3]) / 2.0 - img_center_x)):
-                hist = self.torso_hist(frame, person)
-                if hist is not None:
-                    self.target_id, self.target_hist = person[0], hist
-                    self.get_logger().info(f"Locked target ID {self.target_id}")
-                    return person
-            return None
+        # Every frame: follow the person with the locked ID (no image processing)
+        target = next((p for p in people if p[0] == self.target_id), None)
+        if not check_colour:
+            return target
 
-        # 2. Locked ID is still tracked: trust it only if the shirt colour still matches (guards against ID swaps)
-        for person in people:
-            if person[0] == self.target_id:
-                hist = self.torso_hist(frame, person)
-                if hist is not None and self.colour_distance(hist) < 0.6:
-                    self.target_hist = 0.9 * self.target_hist + 0.1 * hist   # slow update for pose / lighting changes
-                    return person
+        # Every 10th frame: is the locked person still wearing the target outfit?
+        if target is not None and self.outfit_score(frame, target) >= 0.5:
+            self.colour_fails = 0
+            return target
 
-        # 3. Target lost (occluded, left the frame, or the tracker gave it a new ID): pick the best colour match.
-        #    Right after losing it, also require it to be near the last position. After ~1.5 s the drone is
-        #    rotating and the old position is meaningless, so colour alone decides.
-        lost_for = time.time() - self.last_seen_time
-        use_position = lost_for < 1.5 and self.last_target_center is not None
-        frame_w = frame.shape[1]
-        best, best_dist, closest = None, 0.5, 1.0
-        for person in people:
-            hist = self.torso_hist(frame, person)
-            if hist is None:
-                continue
-            dist = self.colour_distance(hist)
-            closest = min(closest, dist)
-            if use_position and abs((person[1] + person[3]) / 2.0 - self.last_target_center[0]) > 0.4 * frame_w:
-                continue
-            if dist < best_dist:
-                best, best_dist = person, dist
-        if best is None:
-            self.get_logger().info(f"Target not found: closest colour distance {closest:.2f} (limit 0.50), "
-                                   f"lost for {lost_for:.1f}s", throttle_duration_sec=1.0)
-            return None
-        self.get_logger().info(f"Re-acquired target: ID {self.target_id} -> {best[0]} (colour distance {best_dist:.2f})")
-        self.target_id = best[0]
-        return best
+        # Find or re-lock: full outfit match, closest to the image centre
+        matches = [p for p in people if self.outfit_score(frame, p) >= 1.0]
+        if matches:
+            best = min(matches, key=lambda p: abs((p[1] + p[3]) / 2.0 - img_center_x))
+            self.get_logger().info(f"Locked target: ID {self.target_id} -> {best[0]}")
+            self.target_id, self.colour_fails = best[0], 0
+            return best
+
+        # Wrong colour and nobody else matches: allow one bad check, unlock on the second
+        if target is not None:
+            self.colour_fails += 1
+            if self.colour_fails >= 2:
+                self.get_logger().info(f"ID {self.target_id} failed the colour check twice, unlocking")
+                self.target_id, self.colour_fails = None, 0
+                return None
+        return target
 
     def image_cb(self, msg):
         if self.mission_step != 'FOLLOWING':
@@ -330,7 +345,7 @@ class TargetFollowerNode(Node):
                 status_text = f"SEARCHING: New Altitude ({abs(self.target_z):.1f}m)"
                 text_color = (0, 0, 255)
 
-# -----------------------------
+        # -----------------------------
         # Depth Visualization (Fixed)
         # -----------------------------
         depth = self.latest_depth_frame
